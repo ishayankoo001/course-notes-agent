@@ -1,11 +1,11 @@
-from pypdf import PdfReader
+import pymupdf
 from pathlib import Path
 from app.db import get_conn
 
 
 def extract_text(pdf_path: Path) -> str:
-    reader = PdfReader(pdf_path)
-    return "\n\n".join(page.extract_text() for page in reader.pages)
+    doc = pymupdf.open(str(pdf_path))
+    return "\n\n".join(page.get_text() for page in doc)
 
 
 def ingest_pdfs(course: str, pdf_dir: Path):
