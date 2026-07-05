@@ -20,10 +20,27 @@
 
 ---
 
+## Chunking (Day 6)
+
+**Decision:** Paragraph-aware chunker (`\n\n` boundaries), ~500-token target, hard ceiling at 1000 tokens for oversized paragraphs (proofs/worked examples stay intact rather than getting split). No overlap between chunks.
+
+**Why no overlap:** deliberate cut, not an oversight — keeping the baseline simple. Revisit if Week 2 evals show failures specifically at paragraph/section boundaries (e.g. a theorem statement separated from its proof).
+
+## Embedding model (Day 6)
+
+**Decision:** OpenAI `text-embedding-3-small`, 1536-dim — matches schema. Chosen over local `sentence-transformers` to keep one fewer moving part while establishing the baseline. Revisit only if API cost becomes a real constraint.
+
+## Manual similarity check findings (Day 6)
+
+**Observation:** Query "What is a line integral?" against the 3 chunks known (via `ILIKE '%line integral%'`) to contain the phrase — 158, 159, 143:
+- Chunk 158 (real content) ranked #1 in the `<=>` similarity search — correct.
+- Chunk 159 (real content, likely continuation) did not make the top 5 — outranked by 3 unrelated double-integral chunks from Chapter 5.
+- Chunk 143 (table-of-contents / front-matter) surfaced in the top 5 — confirms the known front-matter issue with real evidence.
+
+**Action:** Not fixing now. Per the plan, the front-matter filter and any retrieval-quality fixes are scheduled for Thu Jul 9, driven by eval evidence — this is that evidence, logged here so it isn't lost before then.
+
+---
+
 ## Open questions for next session
 
-- Chunk size: 200, 500, or 1000 tokens?
-- Chunk overlap: 0%, 10%, or 20%?
-- Chunking strategy: fixed-size, sentence-aware, or semantic (split at section boundaries)?
-- Embedding model: OpenAI `text-embedding-3-small` ($0.02/MTok) or local `sentence-transformers/all-MiniLM-L6-v2` (free)?
-- Should I add contextual retrieval (Anthropic-style per-chunk blurb) from day one, or ship baseline RAG first and measure improvement?
+- Should contextual retrieval (Anthropic-style per-chunk blurb) be added from day one, or ship baseline RAG first and measure improvement? (Currently: shipping baseline first, per plan rule 2.)

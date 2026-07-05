@@ -18,5 +18,5 @@ venv/
 # OS
 .DS_Store
 
-# Data (keep PDFs out of git history)
+# data (keep PDFs out of git history)
 data/
