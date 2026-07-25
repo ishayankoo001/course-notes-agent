@@ -35,6 +35,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from app.db import get_conn
 from app.retrieval import retrieve
 
 load_dotenv()
@@ -54,43 +55,81 @@ def load_dataset() -> list[dict]:
         return [json.loads(line) for line in f if line.strip()]
 
 
+def resolve_requirements(rows: list[dict]) -> None:
+    """Turn each row's `expected_anchors` into `_requirements`: a list of sets
+    of chunk ids, one set per anchor.
+
+    WHY GROUND TRUTH IS ANCHORED TO SOURCE TEXT, NOT CHUNK IDS: chunk ids come
+    from a SERIAL column and populate_chunks() deletes and re-inserts, so any
+    change to chunking renumbers everything and silently invalidates every row.
+    The next planned work (overlap, contextual retrieval) IS a chunking change —
+    ground truth keyed on ids would die on contact with the very fix the eval
+    recommended. An anchor is a verbatim snippet of the document, which no
+    chunking strategy alters.
+
+    A requirement is a SET because one anchor can live in several chunks, and
+    retrieving any of them satisfies it. Today, with no overlap, every set has
+    exactly one member and this reduces to the old id-matching behaviour. Under
+    overlap, two chunks will legitimately contain the same text and both should
+    count — which is precisely the improvement overlap is supposed to deliver.
+    """
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, content FROM chunks")
+            chunks = cur.fetchall()
+
+    for row in rows:
+        requirements = []
+        for anchor in row["expected_anchors"]:
+            matching = {cid for cid, content in chunks if anchor in content}
+            if not matching:
+                # The dataset no longer describes this corpus. Failing loudly is
+                # the entire point: a silent zero here would look exactly like a
+                # retrieval failure and send you debugging the wrong component.
+                raise RuntimeError(
+                    f"{row['id']}: anchor not found in any chunk — dataset is "
+                    f"stale relative to the corpus.\n  anchor: {anchor[:90]!r}"
+                )
+            requirements.append(matching)
+        row["_requirements"] = requirements
+
+
 # ---------------------------------------------------------------------------
 # PHASE 1 — retrieval quality
 # ---------------------------------------------------------------------------
 
 
-def recall_at_k(retrieved_ids: list[int], expected_ids: list[int], k: int) -> float:
-    """Of the chunks that SHOULD have been found, what fraction appeared in the
-    top k?
+def recall_at_k(retrieved_ids: list[int], requirements: list[set[int]], k: int) -> float:
+    """Of the requirements that SHOULD have been met, what fraction were met in
+    the top k?
 
-        recall@k = |top_k ∩ expected| / |expected|
+        recall@k = (requirements with a chunk in top_k) / (total requirements)
 
-    Why a fraction and not a boolean: your synthesis rows expect TWO chunks.
-    Retrieving one of two is genuinely half a success — the model gets half the
+    One requirement = one anchor = one location in the source document that the
+    answer needs. It is satisfied by retrieving ANY chunk containing that anchor.
+
+    Why a fraction and not a boolean: a genuine synthesis row has TWO
+    requirements. Meeting one of two is half a success — the model gets half the
     story and writes a confident, incomplete answer. A boolean would score that
-    identically to retrieving both, and you'd never see the failure mode those
-    11 rows exist to catch.
+    identically to meeting both, hiding the failure mode those rows exist to
+    catch.
 
     Note `retrieved_ids` is RANK-ORDERED (best first), so "the top k" is just
     the first k elements. Beyond that slice, order doesn't matter here — this is
     set membership. Rank is what reciprocal_rank() below is for.
-
-    TODO(you): implement.
-      - slice the first k of retrieved_ids
-      - count how many expected_ids appear in that slice
-      - divide by len(expected_ids)
-      - guard len(expected_ids) == 0 -> return 0.0. Callers already filter
-        those rows out, but don't leave a ZeroDivisionError lying around.
     """
 
-    sliced = retrieved_ids[:k]
-    expected_set = set(expected_ids)
-    if len(expected_set) == 0: return 0.0
-    return len(expected_set.intersection(sliced)) / len(expected_set)
+    sliced = set(retrieved_ids[:k])
+    if not requirements:
+        return 0.0
+    # A requirement is satisfied if ANY chunk carrying its anchor was retrieved.
+    # With one chunk per requirement this is identical to the plain set
+    # intersection it replaced.
+    return sum(1 for req in requirements if req & sliced) / len(requirements)
 
 
 
-def reciprocal_rank(retrieved_ids: list[int], expected_ids: list[int]) -> float:
+def reciprocal_rank(retrieved_ids: list[int], requirements: list[set[int]]) -> float:
     """1 / (rank of the FIRST correct chunk), 1-based. 0.0 if none were found.
 
         correct chunk at rank 1 -> 1.00
@@ -108,26 +147,24 @@ def reciprocal_rank(retrieved_ids: list[int], expected_ids: list[int]) -> float:
 
     WHY ONLY THE *FIRST* HIT: MRR models "user scans a ranked list top-down and
     stops at the first useful result" — it measures scanning cost, deliberately
-    not coverage. So it under-describes your synthesis rows: it ignores whether
-    the second needed chunk ever showed up. That blind spot is exactly why you
-    report recall too, and why neither number alone is the answer.
-
-    TODO(you): implement.
-      - walk retrieved_ids in order, tracking a 1-based rank
-      - on the first id that's in expected_ids, return 1 / rank
-      - fall through -> return 0.0
+    not coverage. So it under-describes multi-requirement rows: it ignores
+    whether the second needed location ever showed up. That blind spot is
+    exactly why recall is reported too, and why neither number alone is enough.
+    It also inflates on multi-requirement rows, which get more than one chance
+    at a rank-1 hit — so MRR is only comparable between rows with the same
+    number of requirements.
     """
-    for i,val in enumerate(retrieved_ids, start=1):
-        if val in expected_ids:
+    for i, val in enumerate(retrieved_ids, start=1):
+        if any(val in req for req in requirements):
             return 1 / i
     return 0.0
 
 
 def run_phase1(rows: list[dict]) -> None:
-    # Out-of-scope rows have expected_chunk_ids == [], which makes recall 0/0 —
-    # undefined, not zero. Retrieval isn't what's being tested for those rows at
-    # all, so they're excluded here and handled entirely in Phase 2.
-    scored = [r for r in rows if r["expected_chunk_ids"]]
+    # Out-of-scope rows have no anchors, so recall is 0/0 — undefined, not zero.
+    # Retrieval isn't what's being tested for those rows at all; they're excluded
+    # here and handled entirely in Phase 2.
+    scored = [r for r in rows if r["_requirements"]]
     skipped = len(rows) - len(scored)
 
     print(f"\nPHASE 1 — retrieval  ({len(scored)} rows scored, {skipped} out-of-scope skipped)")
@@ -144,34 +181,35 @@ def run_phase1(rows: list[dict]) -> None:
     for row in scored:
         results = retrieve(row["question"], k=MAX_K)
         retrieved_ids = [r["chunk_id"] for r in results]
-        expected_ids = row["expected_chunk_ids"]
+        requirements = row["_requirements"]
 
         # Score the row ONCE, then fan the same numbers into every bucket it
         # belongs to — a per-row score doesn't depend on which bucket it lands in.
         row_scores = {
-            f"recall@{k}": recall_at_k(retrieved_ids, expected_ids, k) for k in K_VALUES
+            f"recall@{k}": recall_at_k(retrieved_ids, requirements, k) for k in K_VALUES
         }
-        row_scores["MRR"] = reciprocal_rank(retrieved_ids, expected_ids)
+        row_scores["MRR"] = reciprocal_rank(retrieved_ids, requirements)
 
         for bucket in ("overall", row["type"]):
             for name, value in row_scores.items():
                 buckets[bucket][name].append(value)
 
-        # A row fails if it didn't retrieve ALL of its expected chunks — not
-        # just if it retrieved none of them.
+        # A row fails if it didn't meet ALL its requirements — not just if it
+        # met none of them.
         #
-        # WHY NOT `rr == 0.0`: MRR only looks at the FIRST hit, so a synthesis
-        # row that finds 1 of its 2 expected chunks scores a perfect MRR of 1.0
-        # while the model is handed half the evidence and writes a confident,
-        # incomplete answer. Gating on rr hid those rows from the very report
-        # meant to surface them. Coverage at MAX_K catches both cases:
+        # WHY NOT `rr == 0.0`: MRR only looks at the FIRST hit, so a row that
+        # meets 1 of its 2 requirements scores a perfect MRR of 1.0 while the
+        # model is handed half the evidence and writes a confident, incomplete
+        # answer. Gating on rr hid those rows from the very report meant to
+        # surface them. Coverage at MAX_K catches both cases:
         #   coverage == 0.0  -> nothing reached the model
         #   0 < coverage < 1 -> partial evidence, the quieter failure
         coverage = row_scores[f"recall@{MAX_K}"]
         if coverage < 1.0:
-            failures.append(
-                (coverage, row["id"], row["question"], expected_ids, retrieved_ids)
-            )
+            # Report the requirements that went UNMET, as the chunk ids that
+            # would have satisfied them — that's what you go read to diagnose.
+            unmet = [sorted(req) for req in requirements if not req & set(retrieved_ids[:MAX_K])]
+            failures.append((coverage, row["id"], row["question"], unmet, retrieved_ids))
 
     metric_names = [f"recall@{k}" for k in K_VALUES] + ["MRR"]
     print(f"{'bucket':<14}{'n':>5}  " + "".join(f"{m:>11}" for m in metric_names))
@@ -191,12 +229,13 @@ def run_phase1(rows: list[dict]) -> None:
             f"\nINCOMPLETE RETRIEVAL at k={MAX_K} ({len(failures)}) — "
             f"{n_total} total, {len(failures) - n_total} partial:"
         )
-        for coverage, qid, question, expected_ids, retrieved_ids in failures:
-            label = "TOTAL  " if coverage == 0.0 else f"PARTIAL"
-            # Which expected chunk actually went missing — the single most
-            # useful field when you go read the chunk to work out why.
-            missing = sorted(set(expected_ids) - set(retrieved_ids[:MAX_K]))
-            print(f"  [{label}] {qid}  expected {expected_ids}, MISSING {missing}")
+        for coverage, qid, question, unmet, retrieved_ids in failures:
+            label = "TOTAL  " if coverage == 0.0 else "PARTIAL"
+            # Each entry is one unmet requirement, listed as the chunk ids that
+            # would have satisfied it. Go read those chunks to diagnose — but
+            # check the ground truth first: three of the four failures in the
+            # Jul 25 baseline turned out to be dataset bugs, not retrieval bugs.
+            print(f"  [{label}] {qid}  UNMET {unmet}")
             print(f"            got {retrieved_ids}")
             print(f"            {question[:82]}")
 
@@ -381,7 +420,7 @@ def run_phase2(rows: list[dict]) -> None:
             # Coverage of THIS request: the same recall metric Phase 1 uses, but
             # computed from the chunks this generation call actually received.
             retrieved_ids = [c.chunk_id for c in response.retrieved_chunks]
-            coverage = recall_at_k(retrieved_ids, row["expected_chunk_ids"], MAX_K)
+            coverage = recall_at_k(retrieved_ids, row["_requirements"], MAX_K)
             if coverage == 0.0:
                 refused_no_evidence.append((row["id"], row["question"]))
             elif coverage < 1.0:
@@ -463,7 +502,13 @@ def main() -> None:
     args = parser.parse_args()
 
     rows = load_dataset()
-    print(f"Loaded {len(rows)} rows from {DATASET_PATH.name}")
+    # Resolve anchors -> chunk ids against the CURRENT corpus, once, up front.
+    # If the corpus has been rechunked out from under the dataset this raises
+    # here rather than silently scoring zeros that look like retrieval failures.
+    resolve_requirements(rows)
+    n_req = sum(len(r["_requirements"]) for r in rows)
+    print(f"Loaded {len(rows)} rows from {DATASET_PATH.name} "
+          f"({n_req} anchors resolved against the current corpus)")
 
     if args.dump_answers:
         dump_answers(rows, args.dump_answers)

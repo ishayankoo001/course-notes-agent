@@ -218,6 +218,98 @@ behaviour doesn't occur.
 
 ---
 
+## Ground-truth audit + anchored dataset (Jul 25, later)
+
+Four decisions taken together: audit the remaining failures (3A), define what
+`expected_chunk_ids` means (2A), anchor ground truth to source text (1A), fix
+`app/ingest.py` (4A).
+
+### The audit: 3 of 4 "retrieval failures" were dataset bugs
+
+| row | claimed | verdict | why |
+|---|---|---|---|
+| q003 | `[187]` | **REAL failure** | `sin(xy)` occurs in exactly one chunk, 187, and it wasn't retrieved |
+| q017 | `[193]` | dataset bug → `[192]` | 192 holds the whole worked example and both terms; 193 only the closing subtraction |
+| q027 | `[189, 190]` | dataset bug → `[190]` | the integral *and* the decoupling discussion are both in 190; 189 never mentions decoupling |
+| q072 | `[177, 178]` | dataset bug → `[177]` | 177 is §2.2.1 *Tangent planes* with the exact equation; 178 is an unrelated worked example |
+
+**Finding 1 (dilution at section boundaries) collapses from n=4 to n=1.** One
+failure is an anecdote, not a pattern. The case for overlap and contextual
+retrieval is materially weaker than the first baseline suggested, and both stay
+deferred.
+
+**Root cause of the bad rows:** `generate_synthesis_questions()` pairs
+*adjacent* chunks and asks for a question requiring both. The model frequently
+writes one answerable from a single chunk, and the pairing gets recorded as
+ground truth regardless. Both audited synthesis rows failed this way. **The nine
+unaudited synthesis rows are suspect** — the bucket's premise is unverified.
+
+### Decision (2A): `expected_*` means *functional*, not *descriptive*
+
+What must be retrieved to answer correctly — **not** everything that mentions
+the topic. Verified by reading chunks, and where possible by the system actually
+answering from them (q017 answered correctly from 192 alone, at rank 1).
+
+Rejected the descriptive reading: it would have given lookup rows two expected
+chunks, capping their recall@1 at 0.5 and breaking the lookup bucket's internal
+comparability — the same trap already documented for synthesis.
+
+### Decision (1A): ground truth anchored to source text
+
+`expected_chunk_ids` → **`expected_anchors`**: verbatim snippets of the source
+document. `resolve_requirements()` maps each anchor to the set of chunks now
+containing it; a requirement is satisfied by retrieving **any** of them.
+
+Chunk ids come from a `SERIAL` column and `populate_chunks()` deletes and
+re-inserts, so *any* chunking change renumbers everything and silently
+invalidates all 53 scored rows — and the next planned work (overlap, contextual
+retrieval) is exactly such a change. Ground truth keyed on ids would have died
+on contact with the fix the eval recommended.
+
+**Why anchors rather than the character offsets originally proposed:** offsets
+would require `chunking.py` to track them, risking the very boundary changes
+being protected against, and 2 of 28 chunks are not verbatim substrings of
+`full_text` (the chunker strips and rejoins paragraphs with `\n\n`, normalising
+whitespace at joins), so offsets can't be recovered post-hoc for those.
+Anchors need no schema change, are human-readable, and self-validate: an anchor
+matching zero chunks raises loudly. Under overlap an anchor will match several
+chunks and any of them will count — which is the improvement overlap is meant
+to deliver.
+
+Migration: all 62 rows, 63 anchors, 0 failures. Anchor = the longest line of the
+source chunk occurring exactly once in the document (window fallback). Note the
+anchors are no more *precise* than the ids they replaced — they mark the same
+regions — they are simply stable.
+
+### New baseline
+
+| bucket | n | recall@1 | recall@3 | recall@5 | MRR |
+|---|---|---|---|---|---|
+| overall | 53 | 0.726 | 0.934 | **0.981** | 0.883 |
+| lookup | 42 | 0.774 | 0.929 | 0.976 | 0.864 |
+| synthesis | 11 | 0.545 | 0.955 | 1.000 | 0.955 |
+
+Up from 0.943 overall — the earlier number was measuring the eval's own bugs.
+One incomplete row remains (q003). Phase 2 was not re-run; the only refusal
+(q003) still classifies as retrieval-caused at coverage 0.0, verified directly.
+
+### Decision (4A): `app/ingest.py`
+
+`--course` / `--pdf-dir` / `--chunk-size` as CLI arguments, and `FileNotFoundError`
+on a missing directory or zero PDFs. The hardcoded `../data/Calculus-2` resolved
+outside the repo from the root, and `glob` over a missing directory returns
+empty — so it **exited 0 having ingested nothing**. Silent success on zero work
+was the real defect; the path was just the trigger.
+
+### New problem found
+
+**q064 is a dud row.** Type `lookup`, question *"What is the highest value of
+this function?"* — no referent, unanswerable — with two anchors (`[181, 188]`).
+It survived the manual dataset pass and is currently being scored. Decide
+whether to delete it.
+
+---
+
 ## Open questions for next session
 
 - Should contextual retrieval (Anthropic-style per-chunk blurb) be added from day one, or ship baseline RAG first and measure improvement? (Currently: shipping baseline first, per plan rule 2. Jul 25 update: Finding 1 above is a concrete case it would fix — a per-chunk blurb naming the worked example would put `e^{yz}` back into chunk 193's embedded text. Still deferred until Phase 2 is measured.)

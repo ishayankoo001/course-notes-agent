@@ -11,9 +11,19 @@ def extract_text(pdf_path: Path) -> str:
 
 
 def ingest_pdfs(course: str, pdf_dir: Path):
+    # Fail loudly on nothing-to-do. glob() over a missing or empty directory
+    # yields an empty iterator, so without this the whole function completes
+    # successfully having inserted zero documents — no error, no warning, and a
+    # confusing afternoon wondering why the chunks table is empty.
+    if not pdf_dir.is_dir():
+        raise FileNotFoundError(f"Not a directory: {pdf_dir.resolve()}")
+    pdfs = sorted(pdf_dir.glob("*.pdf"))
+    if not pdfs:
+        raise FileNotFoundError(f"No *.pdf files in {pdf_dir.resolve()}")
+
     with get_conn() as conn:
         with conn.cursor() as cur:
-            for pdf in pdf_dir.glob("*.pdf"):
+            for pdf in pdfs:
                 cur.execute(
                     "DELETE FROM documents WHERE course = %s AND source_file = %s",
                     (course, pdf.name),
@@ -47,5 +57,22 @@ def populate_chunks(chunk_size: int = 500):
 
 
 if __name__ == "__main__":
-    ingest_pdfs("calculus-2", Path("../data/Calculus-2"))
-    populate_chunks()
+    # Paths come from the command line, not a hardcoded relative string. The
+    # previous default was "../data/Calculus-2", which only resolved correctly
+    # when run from inside app/ — from the repo root it pointed outside the
+    # project entirely.
+    #
+    # WARNING: re-ingesting DELETEs and re-INSERTs, so chunk ids are renumbered.
+    # evals/dataset.jsonl anchors ground truth to source text rather than ids
+    # precisely so it survives that — but any analysis written in terms of raw
+    # chunk ids (e.g. older entries in decisions.md) becomes unreproducible.
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Ingest PDFs into documents + chunks.")
+    parser.add_argument("--course", default="calculus-2")
+    parser.add_argument("--pdf-dir", type=Path, default=Path("data/Calculus-2"))
+    parser.add_argument("--chunk-size", type=int, default=500)
+    args = parser.parse_args()
+
+    ingest_pdfs(args.course, args.pdf_dir)
+    populate_chunks(args.chunk_size)
