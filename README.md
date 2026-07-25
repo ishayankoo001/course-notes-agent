@@ -100,6 +100,17 @@ a 1994 algorithm and a 2024 embedding model pick the same best chunk about
 equally often on this corpus. Dense earns its lead further down the ranking
 (0.98 vs 0.92 at k=5), not at the top.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/recall-curve-dense-vs-bm25-dark.svg">
+  <img alt="Grouped bar chart comparing recall@1, recall@3 and recall@5 for the dense retriever and the BM25 baseline over the same 53 rows. At recall@1 they are tied (0.73 vs 0.71). The gap opens to +0.05 at recall@3 and +0.07 at recall@5." src="docs/charts/recall-curve-dense-vs-bm25-light.svg">
+</picture>
+
+The shape of that gap is the diagnosis. Dense isn't better at *identifying* the
+single right chunk — it's better at **keeping the right chunk somewhere in the
+list** when the question paraphrases the source instead of quoting it. That's
+precisely the capability embeddings are supposed to buy, and precisely the one
+BM25 cannot have: different words, no match, no matter how close the meaning.
+
 ### The case dense retrieval cannot do
 
 q003 asks for the value of `∫_γ sin(xy) dt` around a square. `sin(xy)` appears in
