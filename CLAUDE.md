@@ -181,13 +181,10 @@ docker compose up -d                          # Postgres + pgvector
 
 Run everything from the repo root — `app` and `evals` are packages.
 
-**Gotcha — `python -m app.ingest` is broken from the repo root.** Its
-`__main__` block hardcodes `Path("../data/Calculus-2")`, which resolves to
-`~/PycharmProjects/data/Calculus-2` and does not exist. `glob("*.pdf")` on a
-missing directory yields nothing, so it **exits successfully having inserted
-zero documents** — no error, no warning. The path should be `data/Calculus-2`
-relative to the repo root. Call `ingest_pdfs()`/`populate_chunks()` directly
-with an explicit path until that's fixed.
+`python -m app.ingest` takes `--course` / `--pdf-dir` / `--chunk-size`
+(defaults: `calculus-2`, `data/Calculus-2`, 500) and raises `FileNotFoundError`
+on a missing directory or zero PDFs — fixed 2026-07-25 after it silently
+exited 0 having ingested nothing (see `decisions.md` 4A).
 
 ## Current state (2026-07-25)
 
