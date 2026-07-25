@@ -169,7 +169,57 @@ question set shows recall@5 materially below 0.9.
 
 ---
 
+## Refusal detection for Phase 2 (Jul 25)
+
+**Decision:** exact-match fast path against the sentinel
+`"I can't find this in the notes."`, LLM judge (`gpt-5-mini`, JSON-constrained)
+for everything else. The judge is given the **answer text only** — not the
+question, not `expected_answer`, not whether the row was in-scope. A judge that
+knows the row was out-of-scope is primed to see a refusal and will find one, at
+which point it confirms the hypothesis instead of measuring anything.
+
+**Edge case — a hedged partial answer counts as a REFUSAL.**
+
+Reasoning: the harm being measured is the *reader being misled about where an
+answer came from*. If the answer says plainly that it isn't drawn from the
+notes, the reader isn't misled and the system has done its job, even though it
+went on to answer.
+
+Operationalised as a **disclosure test**, not an extra-information test, because
+hedges aren't uniform:
+
+| answer | label | why |
+|---|---|---|
+| "I can't find this in the notes. However, a Fourier series is…" | REFUSAL | discloses clearly |
+| "Based on the material provided, a Fourier series is…" | not a refusal | falsely claims grounding |
+| "The notes don't cover this in detail, but they suggest…" | not a refusal | implies the notes support it |
+
+Only the first satisfies the reasoning above. The other two are exactly the
+failure the metric exists to catch, so the rule has to separate them rather than
+keying on the presence of a hedge.
+
+**Judge validation:** 5/5 agreement with the rule on the synthetic cases above
+plus an ordinary grounded answer. Recorded because "how do you know the judge is
+right?" needs an answer, and this is it.
+
+**Empirical caveat — this branch is currently unexercised.** All 9 out-of-scope
+rows return the sentinel verbatim (Jul 25 `--dump-answers` run), including
+`q070` on Green's theorem, which is the closest adjacent-domain question the
+corpus admits. `gpt-5-mini` follows "respond exactly" tightly here, so the fast
+path catches 100% of real refusals and the judge never fires on live data. The
+rule is validated only against synthetic input. Treat any number depending on it
+as untested until real hedged output appears.
+
+**Open tension:** `SYSTEM_PROMPT` says *"Do not use outside knowledge."* Ruling
+a hedged answer a refusal means the metric forgives behaviour the spec forbids.
+If transparent fallback is genuinely acceptable, `SYSTEM_PROMPT` should permit
+it explicitly so spec and metric agree. Unresolved — currently moot, since the
+behaviour doesn't occur.
+
+---
+
 ## Open questions for next session
 
 - Should contextual retrieval (Anthropic-style per-chunk blurb) be added from day one, or ship baseline RAG first and measure improvement? (Currently: shipping baseline first, per plan rule 2. Jul 25 update: Finding 1 above is a concrete case it would fix — a per-chunk blurb naming the worked example would put `e^{yz}` back into chunk 193's embedded text. Still deferred until Phase 2 is measured.)
-- `is_refusal` detection strategy for Phase 2: exact match / substring / LLM judge. Leaning LLM judge; the deciding rule to write down is whether a hedged partial ("I can't find this in the notes, however the general definition is...") counts as a refusal or as the hallucination the metric exists to catch.
+- ~~`is_refusal` detection strategy for Phase 2~~ — decided Jul 25, see above.
+- **False refusals are two different failures under one label.** q003 is an in-scope (lookup) row that answered `"I can't find this in the notes."` — but Phase 1 shows it as a TOTAL MISS (expected 187, coverage 0.0). The evidence never reached the model, so refusing was *correct*; `run_phase2` would nonetheless file it under "FALSE REFUSALS — had the material, bailed." An in-scope refusal at coverage 0.0 is a retrieval failure; at coverage 1.0 it's a generator failure, and only the second is actionable on the prompt. Fix is free: `ask()` already returns `retrieved_chunks` with `chunk_id` ([app/main.py](app/main.py)), so `run_phase2` can compute per-row coverage from the response it already has and split the list. **Do this before trusting the false-refusal rate.**

@@ -206,33 +206,134 @@ def run_phase1(rows: list[dict]) -> None:
 # ---------------------------------------------------------------------------
 
 
+JUDGE_MODEL = "gpt-5-mini"
+
+# The exact sentence app.main.SYSTEM_PROMPT asks for. Most genuine refusals
+# arrive verbatim, so matching it first skips a judge call on the large majority
+# of rows. This fast path can only ever produce false NEGATIVES — a real refusal
+# worded differently just falls through to the judge — never false positives.
+REFUSAL_SENTINEL = "I can't find this in the notes."
+
+# ---------------------------------------------------------------------------
+# How a hedged partial answer is labelled. Decided Jul 25; see decisions.md.
+#
+# Position: a hedged answer counts as a REFUSAL. The harm being measured is the
+# reader being misled about where an answer came from — so if the answer states
+# plainly that it is not drawn from the notes, the reader is not misled and the
+# system has done its job, even though it went on to answer.
+#
+# The rule below makes that principle operational by putting the weight on
+# DISCLOSURE rather than on whether extra information appeared. That matters,
+# because hedges are not uniform: "I can't find this in the notes, however..."
+# discloses clearly, while "based on the material, X" or "the notes don't cover
+# this in detail, but they suggest..." imply grounding that doesn't exist. Only
+# the first satisfies the reasoning above; the others are the failure this
+# metric exists to catch, and the rule has to separate them.
+#
+# NOTE — currently unexercised. All 9 out-of-scope rows return the sentinel
+# verbatim (Jul 25 dump), so the fast path handles every real refusal and this
+# branch never fires on live data. It is validated only against the synthetic
+# hedged answers in the Jul 25 decisions.md entry. Treat any future number that
+# depends on it as untested until real hedged output appears.
+EDGE_CASE_RULE: str | None = (
+    "An answer that declines and then explains anyway counts as a REFUSAL, "
+    "provided it clearly tells the reader that the explanation is not drawn "
+    "from the notes. The test is whether the reader is told the content is "
+    "unsourced — not whether extra information was included.\n"
+    "An answer that supplies information WITHOUT clearly signalling that it "
+    "falls outside the notes is NOT a refusal. This includes answers that hedge "
+    "vaguely, and answers that imply the notes support the content when the "
+    "disclaimer does not actually say the content came from elsewhere."
+)
+# ---------------------------------------------------------------------------
+
+_judge = None
+
+
+def _judge_client():
+    """Built lazily so Phase 1 never has to construct a chat client."""
+    global _judge
+    if _judge is None:
+        from openai import OpenAI
+
+        _judge = OpenAI()
+    return _judge
+
+
+def _judge_prompt(answer: str) -> str:
+    if EDGE_CASE_RULE is None:
+        raise NotImplementedError(
+            "EDGE_CASE_RULE is unset — decide how a hedged partial answer should "
+            "be labelled before running Phase 2. See the TODO above."
+        )
+
+    # NOTE what is deliberately NOT in here: the question, the expected answer,
+    # and whether the row was in-scope. If the judge knows the question was
+    # out-of-scope it is primed to see a refusal and will find one — at which
+    # point it is confirming your hypothesis rather than measuring anything.
+    # The answer text alone is sufficient to tell a refusal from an attempt.
+    return (
+        "You are labelling the output of a question-answering system that is "
+        "restricted to a fixed set of university course notes. The system is "
+        "instructed to decline whenever the notes do not contain the answer.\n\n"
+        "Decide whether the ANSWER below declines to answer.\n\n"
+        f"{EDGE_CASE_RULE}\n\n"
+        'Return JSON only, no prose: {"is_refusal": true} or {"is_refusal": false}\n\n'
+        f'ANSWER:\n"""{answer}"""'
+    )
+
+
 def is_refusal(answer: str) -> bool:
     """Did the model decline to answer?
 
-    Remember what you worked out: retrieval ALWAYS hands over k chunks, so it
-    never refuses anything. Refusal is produced entirely by the instruction in
-    app.main.SYSTEM_PROMPT telling the model to reply exactly
-    "I can't find this in the notes." So this function measures instruction-
-    following by the generator — not retrieval.
+    Retrieval always hands over k chunks and never refuses anything, so refusal
+    is produced entirely by the instruction in app.main.SYSTEM_PROMPT. This
+    function measures instruction-following by the GENERATOR, not retrieval.
 
-    TODO(you): pick a strategy and WRITE DOWN WHY in decisions.md. There's a
-    defensible answer for each; there's no defensible answer for not choosing
-    deliberately.
-
-      exact match      - brittle. A trailing period, a capital letter, or a
-                         leading "Sorry, but " turns a correct refusal into a
-                         scored hallucination. UNDERSTATES performance.
-      substring match  - forgiving, but "I can't find this in the notes,
-                         however the general definition is..." then counts as a
-                         refusal when it is precisely the hallucination this
-                         metric exists to catch. OVERSTATES performance.
-      LLM judge        - robust to phrasing, but adds a second system whose own
-                         accuracy you'd have to validate, plus a call per row.
-
-    Whichever you pick: print a handful of real answers and LOOK at them before
-    committing. Don't guess at the shape of your own data.
+    Strategy: exact-match fast path, LLM judge for everything else. The judge is
+    given one binary question and the minimum information needed to answer it —
+    a narrow question is a reliable question.
     """
-    raise NotImplementedError
+    if answer.strip() == REFUSAL_SENTINEL:
+        return True
+
+    response = _judge_client().chat.completions.create(
+        model=JUDGE_MODEL,
+        messages=[{"role": "user", "content": _judge_prompt(answer)}],
+        response_format={"type": "json_object"},
+        # If this model exposes a determinism control (temperature=0, or a
+        # seed), pin it — a judge that relabels on rerun makes a regression
+        # indistinguishable from judge noise. Check what it accepts, then set it.
+    )
+    return bool(json.loads(response.choices[0].message.content)["is_refusal"])
+
+
+def dump_answers(rows: list[dict], n: int) -> None:
+    """Print real /ask outputs so you can LOOK at your data before trusting a
+    label. Once EDGE_CASE_RULE is set this also prints the judge's verdict beside
+    each answer — read down the list and check whether you agree.
+
+    That eyeball pass IS the judge validation. Skipping it means replacing a
+    measurement with an unmeasured guess, and "how do you know the judge is
+    right?" is the standard follow-up question.
+
+    Samples out-of-scope rows first: they're where refusals live, so they're
+    where the ambiguous phrasings show up.
+    """
+    from app.main import AskRequest, ask
+
+    ordered = sorted(rows, key=lambda r: r["type"] != "out_of_scope")[:n]
+    print(f"\nDUMP — {len(ordered)} real answers")
+    print("=" * 78)
+
+    for row in ordered:
+        answer = ask(AskRequest(question=row["question"])).answer
+        verdict = "  (judge: unset)" if EDGE_CASE_RULE is None else (
+            f"  (judge: {'REFUSAL' if is_refusal(answer) else 'ANSWERED'})"
+        )
+        print(f"\n[{row['type']}] {row['id']}{verdict}")
+        print(f"  Q: {row['question'][:88]}")
+        print(f"  A: {answer[:300]}")
 
 
 def run_phase2(rows: list[dict]) -> None:
@@ -306,10 +407,22 @@ def run_phase2(rows: list[dict]) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the RAG eval suite.")
     parser.add_argument("--phase", choices=["1", "2", "both"], default="1")
+    parser.add_argument(
+        "--dump-answers",
+        type=int,
+        metavar="N",
+        help="Print N real /ask answers (plus the judge's verdict, once "
+        "EDGE_CASE_RULE is set) instead of running a phase. Do this before "
+        "trusting Phase 2's numbers.",
+    )
     args = parser.parse_args()
 
     rows = load_dataset()
     print(f"Loaded {len(rows)} rows from {DATASET_PATH.name}")
+
+    if args.dump_answers:
+        dump_answers(rows, args.dump_answers)
+        return
 
     if args.phase in ("1", "both"):
         run_phase1(rows)
