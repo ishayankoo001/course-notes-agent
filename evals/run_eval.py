@@ -360,17 +360,34 @@ def run_phase2(rows: list[dict]) -> None:
     # perfect 9/9 on out-of-scope and is useless — the false-refusal rate is what
     # exposes it. Any single number here lies to you.
     counts = {"in_answered": 0, "in_refused": 0, "out_answered": 0, "out_refused": 0}
-    false_refusals: list[tuple[str, str]] = []
+    # In-scope refusals, split by how much evidence actually reached the model.
+    # See the comment below the loop for why this split is mandatory.
+    refused_no_evidence: list[tuple[str, str]] = []     # coverage == 0.0
+    refused_partial: list[tuple[str, float, str]] = []  # 0 < coverage < 1
+    refused_with_evidence: list[tuple[str, str]] = []   # coverage == 1.0
     hallucinations: list[tuple[str, str]] = []
 
     for row in rows:
-        answer = ask(AskRequest(question=row["question"])).answer
+        # Keep the whole response, not just .answer — it carries the chunk ids
+        # the generator was actually given, which is what lets us attribute a
+        # refusal to the retriever or the generator without a second retrieval.
+        response = ask(AskRequest(question=row["question"]))
+        answer = response.answer
         refused = is_refusal(answer)
         in_scope = row["type"] != "out_of_scope"
 
         if in_scope and refused:
             counts["in_refused"] += 1
-            false_refusals.append((row["id"], row["question"]))
+            # Coverage of THIS request: the same recall metric Phase 1 uses, but
+            # computed from the chunks this generation call actually received.
+            retrieved_ids = [c.chunk_id for c in response.retrieved_chunks]
+            coverage = recall_at_k(retrieved_ids, row["expected_chunk_ids"], MAX_K)
+            if coverage == 0.0:
+                refused_no_evidence.append((row["id"], row["question"]))
+            elif coverage < 1.0:
+                refused_partial.append((row["id"], coverage, row["question"]))
+            else:
+                refused_with_evidence.append((row["id"], row["question"]))
         elif in_scope:
             counts["in_answered"] += 1
         elif refused:
@@ -390,18 +407,46 @@ def run_phase2(rows: list[dict]) -> None:
     if n_out:
         print(f"  correct refusal rate  {counts['out_refused'] / n_out:6.1%}  "
               f"({counts['out_refused']}/{n_out})   want HIGH")
+
+    # WHY THE RAW RATE IS NOT THE HEADLINE NUMBER: an in-scope refusal has two
+    # possible causes with opposite fixes, and only one of them is a generator
+    # defect. If retrieval never delivered the evidence (coverage 0.0), refusing
+    # was the CORRECT behaviour — the alternative was inventing an answer — and
+    # the fix lives in chunking/retrieval, not the prompt. Averaging both into
+    # one rate reproduces, inside Phase 2, exactly the attribution problem the
+    # two-phase split exists to prevent.
     if n_in:
         print(f"  false refusal rate    {counts['in_refused'] / n_in:6.1%}  "
-              f"({counts['in_refused']}/{n_in})   want LOW")
+              f"({counts['in_refused']}/{n_in})   raw — DO NOT read this alone")
+        print(f"    ├─ no evidence      {len(refused_no_evidence):>6}   "
+              f"retrieval failure; the refusal was correct")
+        print(f"    ├─ partial evidence {len(refused_partial):>6}   "
+              f"ambiguous — read these by hand")
+        print(f"    └─ full evidence    {len(refused_with_evidence):>6}   "
+              f"GENERATOR failure — the actionable one")
+        print(f"  generator false refusal rate  "
+              f"{len(refused_with_evidence) / n_in:6.1%}  "
+              f"({len(refused_with_evidence)}/{n_in})   want LOW")
 
     if hallucinations:
         print(f"\nHALLUCINATIONS ({len(hallucinations)}) — answered with no grounding:")
         for qid, answer in hallucinations:
             print(f"  {qid}: {answer[:110]}")
-    if false_refusals:
-        print(f"\nFALSE REFUSALS ({len(false_refusals)}) — had the material, bailed:")
-        for qid, question in false_refusals:
-            print(f"  {qid}: {question[:110]}")
+    if refused_with_evidence:
+        print(f"\nGENERATOR FALSE REFUSALS ({len(refused_with_evidence)}) — "
+              f"all expected chunks were in context, bailed anyway:")
+        for qid, question in refused_with_evidence:
+            print(f"  {qid}: {question[:108]}")
+    if refused_partial:
+        print(f"\nPARTIAL-EVIDENCE REFUSALS ({len(refused_partial)}) — "
+              f"some expected chunks missing; judge these individually:")
+        for qid, coverage, question in refused_partial:
+            print(f"  {qid} (coverage {coverage:.0%}): {question[:92]}")
+    if refused_no_evidence:
+        print(f"\nRETRIEVAL-CAUSED REFUSALS ({len(refused_no_evidence)}) — "
+              f"NOT generator defects; evidence never arrived. Fix retrieval:")
+        for qid, question in refused_no_evidence:
+            print(f"  {qid}: {question[:108]}")
 
 
 def main() -> None:
