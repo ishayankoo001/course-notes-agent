@@ -25,6 +25,16 @@ Measured by `evals/run_eval.py` on a 62-row dataset (42 lookup / 11 synthesis /
 | False refusals attributable to the generator | **0/53** |
 | Out-of-scope questions answered with fabricated content | **0** |
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/recall-by-bucket-dark.svg">
+  <img alt="Grouped bar chart of retrieval recall@1/3/5 for the overall, lookup and synthesis buckets. Recall@5 reaches 0.981 overall, 0.976 for lookup and 1.000 for synthesis. An annotation marks that synthesis recall@1 is capped at 0.59 by construction." src="docs/charts/recall-by-bucket-light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/phase2-outcomes-dark.svg">
+  <img alt="Stacked horizontal bar of all 62 evaluation questions: 52 of 53 in-scope answered from the notes, 1 refused after retrieval missed the evidence, and 9 of 9 out-of-scope correctly refused." src="docs/charts/phase2-outcomes-light.svg">
+</picture>
+
 Exactly one genuine retrieval failure remains across 53 in-scope rows: a query
 for `sin(xy)`, which exists in a single chunk that dense retrieval misses —
 rare exact tokens are precisely what embedding similarity smooths away, which
@@ -75,6 +85,11 @@ source text showed three of the four were wrong ground truth — questions whose
 real answer lived in a different chunk than the dataset claimed. The pattern
 collapsed to n=1, the retrieval work stayed deferred, and every "failure" since
 gets its ground truth verified before the retriever is blamed.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/audit-before-after-dark.svg">
+  <img alt="Paired bar chart of overall recall@1/3/5 before and after the ground-truth audit. Every metric rises: recall@1 from 0.689 to 0.726, recall@3 from 0.896 to 0.934, recall@5 from 0.943 to 0.981 — with the retriever unchanged." src="docs/charts/audit-before-after-light.svg">
+</picture>
 
 Every decision like this — what was chosen, what was rejected, and the
 condition under which it gets revisited — is logged in
