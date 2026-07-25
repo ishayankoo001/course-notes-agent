@@ -310,6 +310,47 @@ whether to delete it.
 
 ---
 
+## Reporting corrections after external review (Jul 25, later)
+
+An outside critique of the README raised four points. Three held; one was itself
+an instance of a trap already documented here.
+
+**Held — no baseline.** 0.98 has nothing to compare against, so it cannot be
+attributed to the embedding pipeline as opposed to the task being easy. Logged
+as the top open item. Cheap because `run_phase1` consumes a ranked list of chunk
+ids and nothing else — swapping the retriever is the entire integration cost.
+
+**Held — overprecision.** Three decimals at n=53 assert precision the sample
+doesn't support. recall@5 = 52/53, Wilson 95% CI **[0.90, 1.00]**; one more bad
+row gives 0.96. All figures in README, CLAUDE.md and the charts moved to two
+decimals with denominators shown.
+
+**Held, and sharper than our own framing — corpus size.** We had written "does
+not demonstrate behavior at scale." The better statement is that it *inflates
+the metric*: at k=5 over 28 chunks, every query returns **18% of the corpus**,
+so recall@5 approaches "did the answer survive keeping a fifth of everything."
+Scope note: this applies to recall@5, not recall@1 — if size made discrimination
+trivial, lookup recall@1 wouldn't sit at 0.77.
+
+**Held — no answer-correctness metric.** Already logged; restated more bluntly.
+`expected_answer` is populated on all 53 rows, so only the scorer is missing.
+
+**Did not hold — "0.726 means the top chunk is wrong 27% of the time."** Overall
+recall@1 has a **ceiling of 0.906**, not 1.00: nine synthesis rows carry two
+requirements and cap at 0.5 each. 0.726 is 80% of achievable. The claim also
+reads recall@1 as a hit rate, which it isn't for multi-requirement rows — such a
+row scoring a rank-1 hit gets 0.5 and is counted as half-wrong for doing exactly
+what was asked. This is trap #1 in CLAUDE.md ("not comparable across buckets
+when `|expected|` differs") applied to the one aggregate that mixes buckets.
+
+The critique's *conclusion* survives: recall@1 is the only number measuring
+discrimination rather than coverage, and it is the weakest. The defensible
+statement is **lookup recall@1 = 0.77 against a ceiling of 0.99**. Ceilings are
+now annotated on the chart and stated in both README and CLAUDE.md, because an
+unlabelled cap is what let a careful reader misread it.
+
+---
+
 ## Open questions for next session
 
 - Should contextual retrieval (Anthropic-style per-chunk blurb) be added from day one, or ship baseline RAG first and measure improvement? (Currently: shipping baseline first, per plan rule 2. Jul 25 update: Finding 1 above is a concrete case it would fix — a per-chunk blurb naming the worked example would put `e^{yz}` back into chunk 193's embedded text. Still deferred until Phase 2 is measured.)

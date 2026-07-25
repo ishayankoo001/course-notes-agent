@@ -107,9 +107,14 @@ reports "wrong" and leaves you guessing.
 
 ## Reading the metrics (three traps)
 
-1. **recall@k is not comparable across buckets when `|expected|` differs.**
-   Synthesis rows expect 2 chunks, so `recall@1 ≤ 0.5` by construction. A
-   synthesis recall@1 of 0.455 is 91% of its ceiling, not a failure.
+1. **recall@k is not comparable across buckets when `|expected|` differs, and
+   overall recall@1 is not comparable to 1.00.** A row needing two chunks scores
+   at most 0.5 at k=1, because the top-1 slot holds one chunk. Ceilings are exact
+   arithmetic, not measurements — **overall 48/53 = 0.91, lookup 41.5/42 = 0.99,
+   synthesis 6.5/11 = 0.59** — against observed 0.73 / 0.77 / 0.55, i.e. 80% /
+   78% / 92% of achievable. Quoting overall recall@1 against a mental baseline of
+   1.00 understates it by a structural artifact. Report the lookup bucket, or
+   report % of ceiling.
 2. **MRR is only meaningful within the lookup bucket.** It scores the *first*
    hit only, so a 2-chunk row gets two chances at a rank-1 hit and reads
    inflated. A synthesis row that finds one chunk and misses the other scores a
@@ -189,9 +194,23 @@ exited 0 having ingested nothing (see `decisions.md` 4A).
 ## Current state (2026-07-25)
 
 Both eval phases work. Baseline after the ground-truth audit and the move to
-anchors: **recall@5 0.981** (lookup 0.976, synthesis 1.000), recall@1 0.726,
-MRR 0.883, **correct-refusal 100%** (9/9), **generator false-refusal 0.0%**
-(0/53), zero hallucinations.
+anchors: **recall@5 0.98** (52/53, 95% CI [0.90, 1.00]), **lookup recall@1 0.77**
+against a ceiling of 0.99, **correct-refusal 9/9**, **generator false-refusal
+0/53**, zero hallucinations.
+
+Report two decimals, not three — at n=53 the third digit is noise, and
+overprecision is the fastest way to look like you don't do evals. **Never quote
+a raw number without its denominator or its ceiling** (see the metric traps
+above); the lookup recall@1 is the only figure here measuring discrimination
+rather than coverage, and it is the weakest.
+
+**There is no baseline.** Nothing establishes what the embedding pipeline
+contributed over a lexical ranker on this dataset. A BM25 run over the same 28
+chunks and 62 questions is the cheapest high-value experiment available — the
+harness already accepts any ranked list of chunk ids, so only the retriever
+needs swapping. Expect BM25 to score high (questions were generated *from* the
+chunks, so vocabulary overlaps heavily) and to plausibly beat dense retrieval on
+q003, whose failure is a rare exact token (`sin(xy)`).
 
 **Neither half is obviously broken.** Exactly one genuine retrieval failure
 remains across 53 rows (q003 — `sin(xy)` exists only in chunk 187, which was not

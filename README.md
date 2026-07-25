@@ -17,17 +17,32 @@ FastAPI `/ask` endpoint.
 Measured by `evals/run_eval.py` on a 62-row dataset (42 lookup / 11 synthesis /
 9 out-of-scope), after the ground-truth audit:
 
-| Metric | Value |
-|---|---|
-| recall@5 (overall) | **0.981** (lookup 0.976, synthesis 1.000) |
-| recall@1 / MRR | 0.726 / 0.883 |
-| Correct refusals on out-of-scope questions | **9/9 (100%)** |
-| False refusals attributable to the generator | **0/53** |
-| Out-of-scope questions answered with fabricated content | **0** |
+| Metric | Value | |
+|---|---|---|
+| recall@5 (overall) | **0.98** | 52/53 · 95% CI [0.90, 1.00] |
+| recall@1 (lookup) | 0.77 | ceiling 0.99 → 78% of achievable |
+| recall@1 (overall) | 0.73 | ceiling **0.91**, not 1.00 — see below |
+| MRR (lookup only) | 0.86 | not comparable across buckets |
+| Correct refusals on out-of-scope questions | **9/9** | |
+| False refusals attributable to the generator | **0/53** | |
+| Out-of-scope questions answered with fabricated content | **0** | |
+
+Two decimals, deliberately: at n=53, recall@5 of 0.98 is *one* failure, and one
+more bad row would make it 0.96. Three decimals would assert precision this
+sample size doesn't support.
+
+**recall@1 has a different ceiling in every bucket.** A row whose answer needs
+two chunks can score at most 0.5 at k=1, because the top-1 slot holds one chunk.
+Nine of the eleven synthesis rows are like that, so the *overall* recall@1 cannot
+exceed 0.91 — quoting 0.73 against a mental baseline of 1.00 understates it by a
+structural artifact rather than measuring anything. **`recall@1` on the lookup
+bucket (0.77, ceiling 0.99) is the honest measure of ranking quality**, and it is
+the weakest number here: the one metric that measures discrimination rather than
+coverage.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/charts/recall-by-bucket-dark.svg">
-  <img alt="Grouped bar chart of retrieval recall@1/3/5 for the overall, lookup and synthesis buckets. Recall@5 reaches 0.981 overall, 0.976 for lookup and 1.000 for synthesis. An annotation marks that synthesis recall@1 is capped at 0.59 by construction." src="docs/charts/recall-by-bucket-light.svg">
+  <img alt="Grouped bar chart of retrieval recall@1/3/5 for the overall, lookup and synthesis buckets. Recall@5 reaches 0.98 overall, 0.98 for lookup and 1.00 for synthesis. Annotations mark that recall@1 has a different ceiling in each bucket — 0.91 overall, 0.99 lookup, 0.59 synthesis — because rows needing two chunks cannot exceed 0.5 at k=1." src="docs/charts/recall-by-bucket-light.svg">
 </picture>
 
 <picture>
@@ -88,7 +103,7 @@ gets its ground truth verified before the retriever is blamed.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/charts/audit-before-after-dark.svg">
-  <img alt="Paired bar chart of overall recall@1/3/5 before and after the ground-truth audit. Every metric rises: recall@1 from 0.689 to 0.726, recall@3 from 0.896 to 0.934, recall@5 from 0.943 to 0.981 — with the retriever unchanged." src="docs/charts/audit-before-after-light.svg">
+  <img alt="Paired bar chart of overall recall@1/3/5 before and after the ground-truth audit. Every metric rises: recall@1 from 0.69 to 0.73, recall@3 from 0.90 to 0.93, recall@5 from 0.94 to 0.98 — with the retriever unchanged, because the corrections were to the dataset rather than the system." src="docs/charts/audit-before-after-light.svg">
 </picture>
 
 Every decision like this — what was chosen, what was rejected, and the
@@ -99,11 +114,27 @@ condition under which it gets revisited — is logged in
 
 Stated here because the numbers above are meaningless without them:
 
-- **Small corpus.** One PDF, 28 chunks. This is an eval-methodology project,
-  not an infrastructure project; nothing here demonstrates behavior at scale.
-- **Answer correctness is not yet measured.** Phase 2's 2×2 treats "in-scope
-  and answered" as correct without checking the answer against
-  `expected_answer`. This is the biggest open gap.
+- **No baseline — the biggest gap in these numbers.** There is nothing to
+  compare 0.98 against, so it is impossible to say what the embedding pipeline
+  contributed. A BM25 run over the same 28 chunks and the same 62 questions
+  would settle it, and given that the questions were generated *from* the source
+  chunks (heavy vocabulary overlap), lexical matching might well match dense
+  retrieval here. Until that runs, the headline number describes the task as
+  much as the system.
+- **Small corpus, and it inflates the metric — not just the generality.** One
+  PDF, 28 chunks. At k=5 every query returns **18% of the entire corpus**, so
+  recall@5 is close to asking "did the answer survive keeping a fifth of
+  everything." Near-duplicate distractors are essentially absent at this size,
+  and retrieval quality degrades non-linearly as a corpus grows: 0.98 here
+  predicts nothing about 28,000 chunks. This is an eval-methodology project, not
+  an infrastructure one.
+- **Answer correctness is not measured at all.** Every headline number above is
+  about whether evidence *arrived* or whether the model *declined* — none is
+  about whether the answer was right. Phase 2's 2×2 counts "in-scope and
+  answered" as correct without ever reading the answer. `expected_answer` is
+  already populated on all 53 rows, so the data exists; only the scorer is
+  missing, and it needs an LLM judge for free-text equivalence (a second system
+  whose own accuracy would have to be validated).
 - **9 of 11 synthesis rows are unaudited**, and both audited ones turned out to
   be answerable from a single chunk — the bucket's premise (questions requiring
   two chunks) is unverified.
