@@ -32,6 +32,13 @@
 
 ## Manual similarity check findings (Day 6)
 
+> **STALE (Jul 25):** the chunk ids below (143, 158, 159) no longer exist. The
+> corpus was re-chunked and re-ingested after the Day 6 chunking change, which
+> renumbered everything — `chunks` now runs 169–196 (28 rows). The *conclusions*
+> still hold and were re-confirmed with current ids in the Jul 25 entry below;
+> the specific ids here are unreproducible. Lesson: log chunk **content**, not
+> just ids, when the chunker is still in flux.
+
 **Observation:** Query "What is a line integral?" against the 3 chunks known (via `ILIKE '%line integral%'`) to contain the phrase — 158, 159, 143:
 - Chunk 158 (real content) ranked #1 in the `<=>` similarity search — correct.
 - Chunk 159 (real content, likely continuation) did not make the top 5 — outranked by 3 unrelated double-integral chunks from Chapter 5.
@@ -41,6 +48,128 @@
 
 ---
 
+## Retrieval eval — Phase 1 baseline (Jul 25)
+
+First real measurement of the retriever, via `evals/run_eval.py --phase 1`.
+53 of 62 dataset rows scored; the 9 `out_of_scope` rows are excluded because
+their `expected_chunk_ids` is `[]`, making recall `0/0` — undefined, not zero.
+Retrieval isn't what those rows test. k=5.
+
+| bucket | n | recall@1 | recall@3 | recall@5 | MRR |
+|---|---|---|---|---|---|
+| overall | 53 | 0.689 | 0.896 | 0.943 | 0.864 |
+| lookup | 42 | 0.750 | 0.905 | 0.952 | 0.840 |
+| synthesis | 11 | 0.455 | 0.864 | 0.909 | 0.955 |
+
+**Two numbers in this table are easy to misread — noting so future-me doesn't:**
+
+1. **synthesis recall@1 = 0.455 is not a failure; it's 91% of the ceiling.**
+   Synthesis rows expect 2 chunks and the top-1 slice holds 1, so
+   `recall@1 ≤ 0.5` by construction. `0.455 × 11 = 5.0`, and each row scores 0
+   or 0.5 → **10 of 11 synthesis rows put an expected chunk at rank 1**.
+   recall@k is not comparable across buckets when `|expected|` differs.
+2. **synthesis MRR (0.955) > lookup MRR (0.840) is an artifact, not a finding.**
+   MRR scores only the *first* hit, so a 2-chunk row gets two chances at a
+   rank-1 hit. A synthesis row that nails one chunk and misses the other scores
+   a perfect 1.0. **MRR is only meaningful within the lookup bucket**; for
+   synthesis, coverage (recall@5) is the number that matters.
+
+### Finding 1 — dilution at section boundaries (this is the overlap trigger)
+
+Both total misses are the same failure. q017 asks for the value of
+`∭_Ω e^{yz} dxdydz`, expected chunk 193. Chunk 193 is 1574 chars and reads:
+
+```
+Therefore, it is possible to conclude that: ∭_Ω e^yz dxdydz = (e−2)/6
+5.3  Integration by change of variable
+Sometimes, integrating a function f: Ω⊂Rⁿ→R can be a tricky task...
+```
+
+The `e^{yz}` answer is **~100 chars, about 6% of the chunk**; the other 94% is
+the opening of an unrelated section. The chunk straddles a section boundary —
+the worked example's *conclusion* got orphaned onto the head of the next
+topic's chunk. One vector must represent both topics, so it points at neither.
+
+q003 (`∫_γ sin(xy) dt` over a square, expected 187) is the same shape: a
+1970-char chunk of general piecewise-curve theory with the specific example
+buried inside and averaged out.
+
+**This is exactly the revisit condition written into the Day 6 chunking
+decision** ("failures specifically at paragraph/section boundaries, e.g. a
+theorem statement separated from its proof"). The evidence has arrived. Overlap
+would directly address the orphaned-conclusion case.
+
+**All 4 failures share it.** After widening the failure condition from
+`rr == 0.0` to `coverage < 1.0` (see below), two more surfaced. Every chunk that
+went missing opens with text that does not describe its own contents:
+
+| row | missing chunk | how that chunk opens | kind |
+|---|---|---|---|
+| q017 | 193 | "Therefore, it is possible to conclude that:" | continuation fragment |
+| q072 | 178 | "Start by computing the limit of the differen…" | continuation fragment |
+| q003 | 187 | "4.6.1 Computing line integrals with respect to a piece-wise curve" | section header |
+| q027 | 189 | "Chapter 5 Multiple integrals 5.1 Defining do…" | section header |
+
+Two chunks that begin mid-thought, two dominated by structural heading text.
+Zero failures among chunks that open by stating their own subject. Both partial
+misses are also **adjacent-chunk** misses — the retriever found one of two
+consecutive chunks and missed its neighbour, which is the same boundary problem
+seen from the synthesis side.
+
+Sharper statement of the root cause than "dilution": **a chunk retrieves badly
+when its text does not stand alone.** That's precisely what contextual
+retrieval fixes (prepend a generated blurb naming what the chunk is about) and
+what overlap partially fixes (drag the preceding context in). Two candidate
+fixes, one diagnosis, four rows of evidence.
+
+### Finding 2 — front-matter/hub problem, now quantified
+
+Mean cosine similarity of each chunk to every other chunk ("hubness"):
+
+- **193 is the most hub-like chunk in the corpus (0.606)** — and it still lost
+  the query about its own first sentence. Being near the corpus centroid means
+  generically similar to everything, distinctively similar to nothing.
+- **170 (table of contents) ranks #3 at 0.594.** Front matter is topically
+  bland, which places it near the centre, which is why it surfaces in unrelated
+  queries. This replaces the Day 6 anecdote with a number.
+- Range across the corpus: 0.368 (title page) → 0.606. Narrow, as expected for
+  a single-subject corpus with an anisotropic embedding space.
+
+### Finding 3 — both misses are rare-exact-token queries
+
+`sin(xy)`, `e^{yz}`. Dense embeddings are built to generalize — they map
+"compute a double integral" and "evaluate an iterated integral" to nearby
+points, which is the whole point — and that same smoothing destroys rare
+literal strings. BM25 has the opposite profile: poor at paraphrase, excellent
+at rare exact tokens. **This is the actual, evidence-backed argument for hybrid
+search here**, as opposed to adding it because tutorials do.
+
+### Caveat on these numbers
+
+The dataset was generated *from* the chunks by `gpt-5-mini`, so each question
+was written by a model looking directly at its expected chunk. Phrasing
+overlaps the source text far more than a real student's question would.
+**Treat 0.943 as an optimistic upper bound.** Also: `expected_chunk_ids` is an
+LLM-written oracle that was never fully hand-verified — when a row misses,
+check whether the retriever failed or whether the row's ground truth is wrong
+(chunks 189/190/191 all discuss double integrals; a question "from" 189 may be
+answered as well or better by 191).
+
+### Decision: not fixing retrieval yet
+
+recall@5 = 0.943 means the ceiling is already ~94%, on data biased in our
+favour, with only 2 hard misses out of 53. **Retrieval is not the bottleneck.**
+Phase 2 (generation: correct-refusal rate vs false-refusal rate) is entirely
+unmeasured. Optimising the measured half while the unmeasured half sits
+untouched is the wrong trade — overlap, contextual retrieval, hybrid search and
+reranking all stay on the shelf until Phase 2 has numbers.
+
+**Revisit when:** Phase 2 is measured, or when a non-generated (hand-written)
+question set shows recall@5 materially below 0.9.
+
+---
+
 ## Open questions for next session
 
-- Should contextual retrieval (Anthropic-style per-chunk blurb) be added from day one, or ship baseline RAG first and measure improvement? (Currently: shipping baseline first, per plan rule 2.)
+- Should contextual retrieval (Anthropic-style per-chunk blurb) be added from day one, or ship baseline RAG first and measure improvement? (Currently: shipping baseline first, per plan rule 2. Jul 25 update: Finding 1 above is a concrete case it would fix — a per-chunk blurb naming the worked example would put `e^{yz}` back into chunk 193's embedded text. Still deferred until Phase 2 is measured.)
+- `is_refusal` detection strategy for Phase 2: exact match / substring / LLM judge. Leaning LLM judge; the deciding rule to write down is whether a hedged partial ("I can't find this in the notes, however the general definition is...") counts as a refusal or as the hallucination the metric exists to catch.
