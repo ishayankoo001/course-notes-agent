@@ -204,13 +204,19 @@ a raw number without its denominator or its ceiling** (see the metric traps
 above); the lookup recall@1 is the only figure here measuring discrimination
 rather than coverage, and it is the weakest.
 
-**There is no baseline.** Nothing establishes what the embedding pipeline
-contributed over a lexical ranker on this dataset. A BM25 run over the same 28
-chunks and 62 questions is the cheapest high-value experiment available — the
-harness already accepts any ranked list of chunk ids, so only the retriever
-needs swapping. Expect BM25 to score high (questions were generated *from* the
-chunks, so vocabulary overlaps heavily) and to plausibly beat dense retrieval on
-q003, whose failure is a rare exact token (`sin(xy)`).
+**The baseline exists** — `app/bm25.py`, untuned Okapi BM25, run via
+`--retriever compare`. Results: dense recall@5 0.98, BM25 0.92, **union 1.00**.
+At top-1 they tie (lookup recall@1 0.77 vs 0.76), so a large share of the
+headline number is attributable to the task, not the embedding model.
+
+**Their failures are disjoint** — dense alone rescues 6 rows, BM25 alone rescues
+1 (q003, `sin(xy)`, a rare exact token dense smooths away), and no row is missed
+by both. That is the measured case for hybrid search (RRF or weighted merge),
+which is now the best-motivated next build — ahead of overlap and contextual
+retrieval, whose evidence collapsed in the audit.
+
+**Any future retrieval change must beat BOTH baselines to count as progress.**
+Beating only dense is not evidence; BM25 is free.
 
 **Neither half is obviously broken.** Exactly one genuine retrieval failure
 remains across 53 rows (q003 — `sin(xy)` exists only in chunk 187, which was not

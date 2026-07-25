@@ -2,11 +2,23 @@
 
 A RAG system over university course notes (Calculus 2), built **eval-first**: the
 retrieval pipeline is deliberately simple, and the most developed part of the
-repo is the harness that measures it. The headline finding so far is that **the
-eval's own ground truth was wrong more often than the retriever** — 3 of the 4
-"retrieval failures" in the first baseline turned out to be dataset bugs, and
-auditing them collapsed the case for the fancy retrieval work the numbers
-initially seemed to demand.
+repo is the harness that measures it.
+
+Two findings drive the whole project, and both came from distrusting a number
+rather than building a feature:
+
+> ### 1. The eval's ground truth was wrong more often than the retriever
+> Four rows failed. The obvious reading was "retrieval is broken," and the four
+> failures even shared a tidy root cause. **Three of the four turned out to be
+> bugs in the answer key** — the eval was marking successes as failures. The
+> pattern collapsed to n=1, and the week of retrieval work it seemed to justify
+> was never needed. [→ the audit](#the-audit)
+>
+> ### 2. A 1990s word-counting algorithm ties a modern embedding model here
+> BM25 — no neural network, no training, no API — matches `text-embedding-3-small`
+> at top-1 ranking (0.76 vs 0.77) and **decisively beats it on the one query
+> dense retrieval genuinely fails**. The two fail on completely disjoint rows,
+> and together they cover **100%** of the dataset. [→ the baseline](#the-baseline-does-the-embedding-model-earn-its-keep)
 
 **Pipeline:** PDF → paragraph-aware chunks → `text-embedding-3-small` vectors in
 Postgres/pgvector → cosine top-k → grounded answer from `gpt-5-mini` behind a
@@ -50,15 +62,85 @@ coverage.
   <img alt="Stacked horizontal bar of all 62 evaluation questions: 52 of 53 in-scope answered from the notes, 1 refused after retrieval missed the evidence, and 9 of 9 out-of-scope correctly refused." src="docs/charts/phase2-outcomes-light.svg">
 </picture>
 
-Exactly one genuine retrieval failure remains across 53 in-scope rows: a query
-for `sin(xy)`, which exists in a single chunk that dense retrieval misses —
-rare exact tokens are precisely what embedding similarity smooths away, which
-is the evidence-backed (and so far unacted-on) argument for hybrid search.
-
 **These numbers are optimistic by construction.** The questions were generated
 by a model looking directly at the source chunks, so their phrasing overlaps
 the source far more than a real student's would. They are an upper bound, and
 the repo treats them as one.
+
+## The baseline: does the embedding model earn its keep?
+
+`recall@5 = 0.98` means nothing on its own. It could describe an excellent
+pipeline or an easy task — 28 chunks, questions written *from* those chunks, and
+`k=5` handing back 18% of the corpus every query. A number you can't attribute
+isn't evidence.
+
+So [`app/bm25.py`](app/bm25.py) implements the oldest thing that could possibly
+work: **BM25**, hand-rolled in ~60 lines. Rank documents by how many *rare* query
+words they contain, with saturation and length normalisation. No embeddings, no
+model, no API call, no training — arithmetic over word counts, published in 1994.
+Textbook `k1=1.5, b=0.75`, plain `\w+` tokenisation, **deliberately not tuned**.
+
+```bash
+.venv/bin/python -m evals.run_eval --phase 1 --retriever compare
+```
+
+| retriever | recall@5 | lookup recall@1 | rows missed |
+|---|---|---|---|
+| dense — `text-embedding-3-small` | **0.98** | **0.77** | 1 |
+| BM25 — word counts, no model | 0.92 | 0.76 | 6 |
+| **union of both** (≤10 chunks) | **1.00** | — | **0** |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/baseline-dense-vs-bm25-dark.svg">
+  <img alt="Horizontal bar chart comparing recall@5 over the same 53 rows: dense embeddings 0.98 with 1 row missed, untuned BM25 0.92 with 6 rows missed, and the union of both 1.00 with 0 rows missed. The two retrievers fail on disjoint rows and tie at top-1 ranking." src="docs/charts/baseline-dense-vs-bm25-light.svg">
+</picture>
+
+**At top-1 ranking they are tied.** 0.77 vs 0.76 on 42 rows is not a difference;
+a 1994 algorithm and a 2024 embedding model pick the same best chunk about
+equally often on this corpus. Dense earns its lead further down the ranking
+(0.98 vs 0.92 at k=5), not at the top.
+
+### The case dense retrieval cannot do
+
+q003 asks for the value of `∫_γ sin(xy) dt` around a square. `sin(xy)` appears in
+**exactly one of 28 chunks** — the strongest possible signal for a lexical
+ranker, and the exact thing an embedding smooths into a general "trig function"
+direction:
+
+```
+BM25                              dense (text-embedding-3-small)
+  1. chunk 187   19.40  ← TARGET    1. chunk 191   0.494
+  2. chunk 174   10.81               2. chunk 196   0.447
+  3. chunk 186   10.59               3. chunk 192   0.444
+  4. chunk 191    8.06               4. chunk 195   0.433
+  5. chunk 173    6.05               5. chunk 194   0.427
+                                     ...chunk 187 is nowhere in the top 5
+```
+
+BM25 ranks it **first, at nearly double the runner-up's score.** Dense never
+surfaces it. This is the single genuine retrieval failure in the entire repo,
+and the free 1994 baseline solves it outright.
+
+### The actual result: they fail on disjoint rows
+
+```
+both retrievers succeed   46
+only dense succeeds        6   q014, q029, q055, q064, q074, q075
+only BM25 succeeds         1   q003
+neither succeeds           0   ← nothing is out of reach of both
+```
+
+**Zero overlap in their failures.** Dense wins on paraphrase, where the question
+and the chunk share meaning but not words. BM25 wins on rare exact tokens —
+formulas, symbols, identifiers — which is precisely what embeddings are built to
+smooth away. Every row in the dataset is retrievable by at least one, so the
+union reaches **1.00**.
+
+That is the evidence-backed argument for hybrid search, and it is worth more
+than the 0.98: not "tutorials add BM25" but *"on this corpus the two methods have
+measurably complementary failure modes, and here are the seven rows that show
+it."* Hybrid ranking (RRF or a weighted merge) is the obvious next build — and
+it is now motivated by a measurement instead of a habit.
 
 ## The part that matters: the eval harness
 
@@ -93,13 +175,44 @@ instead of scoring as a miss.
 
 ### The audit
 
-The first baseline reported four retrieval failures sharing a plausible root
-cause (chunks straddling section boundaries), which looked like a clear case
-for overlap and contextual retrieval. Auditing each failure against the actual
-source text showed three of the four were wrong ground truth — questions whose
-real answer lived in a different chunk than the dataset claimed. The pattern
-collapsed to n=1, the retrieval work stayed deferred, and every "failure" since
-gets its ground truth verified before the retriever is blamed.
+The first baseline reported four retrieval failures, and they shared a
+persuasive root cause: every missing chunk opened with text that didn't describe
+its own contents — two continuation fragments (*"Therefore, it is possible to
+conclude that…"*), two section headers. Chunks were being cut in the wrong
+places. The fix was obvious: add overlap, add contextual retrieval.
+
+**Instead of building it, I checked the answer key.**
+
+Take q017, *"What final value do the notes give for `∭_Ω e^{yz} dxdydz`?"* The
+dataset says the answer is in chunk 193. Retrieval returned `[192, 195, 194,
+191, 196]`. Verdict: total miss. But the system's answer was `(e−2)/6` —
+**correct** — citing chunk 192, which it had retrieved at rank 1. Reading 192
+explains why: it contains the entire worked example and both terms, `(e−1)/6`
+and `1/6`. Chunk 193 holds only the closing subtraction. The model got the right
+chunk and did the last step itself.
+
+The retriever put the right chunk first. **The answer key named the wrong one** —
+`gpt-5-mini` wrote it while looking at 193 and had no way to know 192 carried the
+same example.
+
+| row | answer key said | reality |
+|---|---|---|
+| q003 | 187 | **key correct — a real retrieval failure** |
+| q017 | 193 | key wrong → 192 |
+| q027 | 189, 190 | key wrong → 190 |
+| q072 | 177, 178 | key wrong → 177 |
+
+Three of four "retrieval failures" were bookkeeping errors in the test.
+recall@5 rose from 0.94 to 0.98 **with the retriever untouched** — the
+corrections were all to the dataset.
+
+The number moving isn't the point. The point is that the case for a week of
+retrieval work rested on four failures sharing a pattern; after the audit there
+was one failure, and one is an anecdote. **When a test fails there are two
+hypotheses — the system is broken, or the test is broken — and most people only
+consider the first.** Here the test was wrong three times as often as the
+system. Ground truth is software too, and this ground truth was written by a
+language model reading the very chunks it was labelling.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/charts/audit-before-after-dark.svg">
@@ -114,13 +227,11 @@ condition under which it gets revisited — is logged in
 
 Stated here because the numbers above are meaningless without them:
 
-- **No baseline — the biggest gap in these numbers.** There is nothing to
-  compare 0.98 against, so it is impossible to say what the embedding pipeline
-  contributed. A BM25 run over the same 28 chunks and the same 62 questions
-  would settle it, and given that the questions were generated *from* the source
-  chunks (heavy vocabulary overlap), lexical matching might well match dense
-  retrieval here. Until that runs, the headline number describes the task as
-  much as the system.
+- **The baseline exists now, and it is unflattering.** BM25 gets within 0.01 of
+  the embedding model at top-1. That doesn't mean the dense pipeline is
+  worthless — it wins at k=5 and on paraphrase — but it does mean a large share
+  of the headline number is attributable to the task, not the technique. Any
+  future retrieval change must beat *both* baselines to count as progress.
 - **Small corpus, and it inflates the metric — not just the generality.** One
   PDF, 28 chunks. At k=5 every query returns **18% of the entire corpus**, so
   recall@5 is close to asking "did the answer survive keeping a fifth of
@@ -162,6 +273,7 @@ python -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 ```bash
 .venv/bin/python -m evals.run_eval --phase 1  # retrieval metrics, no generation calls
+.venv/bin/python -m evals.run_eval --phase 1 --retriever compare  # dense vs BM25
 .venv/bin/python -m evals.run_eval --phase 2  # generation + refusal metrics (~62 calls)
 ```
 
@@ -172,7 +284,8 @@ app/
   ingest.py      PDF → documents.full_text          (pymupdf)
   chunking.py    full_text → chunks                 (paragraph-aware, ~500 tok)
   embeddings.py  chunks → 1536-dim vectors          (batched, resumable)
-  retrieval.py   question → top-k chunks            (cosine distance)
+  retrieval.py   question → top-k chunks            (dense, cosine distance)
+  bm25.py        question → top-k chunks            (lexical baseline, no model)
   main.py        /ask: retrieve → context → answer  (FastAPI)
 evals/
   generate_dataset.py   dataset generation from chunks

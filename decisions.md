@@ -351,6 +351,66 @@ unlabelled cap is what let a careful reader misread it.
 
 ---
 
+## BM25 baseline (Jul 25, later)
+
+**Decision:** add `app/bm25.py` — hand-rolled Okapi BM25, ~60 lines, no new
+dependency. Exposes the same `retrieve(question, k)` signature as
+`app.retrieval`, so `run_phase1` swaps retrievers without knowing which it drives.
+`--retriever dense|bm25|compare`.
+
+**Deliberately untuned:** textbook `k1=1.5`, `b=0.75`, plain `\w+` tokenisation.
+Note that tokeniser splits `sin(xy)` into `['sin', 'xy']` — preserving math
+notation would likely help BM25, and was left alone precisely because tuning a
+baseline until it wins is as dishonest as tuning it until it loses.
+
+**Prediction on record before running** (committed in `968565c`): BM25 would
+score high because questions were generated from the chunks, and would plausibly
+beat dense on q003. Both held.
+
+### Results
+
+| retriever | recall@5 | lookup recall@1 | rows missed |
+|---|---|---|---|
+| dense (`text-embedding-3-small`) | 0.981 | 0.774 | 1 |
+| BM25 (untuned) | 0.915 | 0.762 | 6 |
+| union of both (≤10 chunks) | **1.000** | — | **0** |
+
+**Dense wins overall but ties at top-1.** 0.774 vs 0.762 across 42 lookup rows
+is not a difference. A 1994 algorithm picks the same best chunk about as often
+as a 2024 embedding model on this corpus. Dense's advantage is further down the
+ranking, not at rank 1.
+
+**q003, the single genuine retrieval failure in the repo:** BM25 ranks the target
+chunk **1st at 19.40, nearly 2x the runner-up (10.81)**; dense doesn't surface it
+in the top 5 at all. `sin(xy)` occurs in exactly 1 of 28 chunks — maximal IDF,
+and exactly the kind of rare literal an embedding smooths into a generic
+direction.
+
+### The finding: complementary failure modes
+
+```
+both succeed 46 · dense only 6 (q014,q029,q055,q064,q074,q075) · bm25 only 1 (q003) · neither 0
+```
+
+Zero overlap in failures, and the union covers every row. This is the
+evidence-backed argument for hybrid search — **not** "tutorials add BM25", but
+seven specific rows demonstrating the two methods miss disjoint things on this
+corpus.
+
+**Reprioritises the deferred retrieval work.** Hybrid ranking (RRF or weighted
+merge) now has direct measured support, while overlap and contextual retrieval
+rest on the n=1 that survived the audit. Hybrid goes first.
+
+**New standing rule:** any future retrieval change must beat **both** baselines.
+Beating dense alone is not evidence of progress when BM25 is free.
+
+**Caveats.** q064 (the dud row with no referent) is among the six dense-only
+wins and is noise, not signal. The union figure uses up to 10 chunks against the
+others' 5, so it is an upper bound on what a hybrid ranker could achieve, not a
+prediction — a real hybrid must merge into a *single* top-5.
+
+---
+
 ## Open questions for next session
 
 - Should contextual retrieval (Anthropic-style per-chunk blurb) be added from day one, or ship baseline RAG first and measure improvement? (Currently: shipping baseline first, per plan rule 2. Jul 25 update: Finding 1 above is a concrete case it would fix — a per-chunk blurb naming the worked example would put `e^{yz}` back into chunk 193's embedded text. Still deferred until Phase 2 is measured.)

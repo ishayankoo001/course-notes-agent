@@ -160,14 +160,14 @@ def reciprocal_rank(retrieved_ids: list[int], requirements: list[set[int]]) -> f
     return 0.0
 
 
-def run_phase1(rows: list[dict]) -> None:
+def run_phase1(rows: list[dict], retriever=retrieve, label: str = "dense") -> None:
     # Out-of-scope rows have no anchors, so recall is 0/0 — undefined, not zero.
     # Retrieval isn't what's being tested for those rows at all; they're excluded
     # here and handled entirely in Phase 2.
     scored = [r for r in rows if r["_requirements"]]
     skipped = len(rows) - len(scored)
 
-    print(f"\nPHASE 1 — retrieval  ({len(scored)} rows scored, {skipped} out-of-scope skipped)")
+    print(f"\nPHASE 1 — retrieval [{label}]  ({len(scored)} rows scored, {skipped} out-of-scope skipped)")
     print("=" * 78)
 
     # bucket -> metric -> per-row scores. "overall" plus one bucket per question
@@ -179,7 +179,7 @@ def run_phase1(rows: list[dict]) -> None:
     failures: list[tuple[float, str, str, list[int], list[int]]] = []
 
     for row in scored:
-        results = retrieve(row["question"], k=MAX_K)
+        results = retriever(row["question"], k=MAX_K)
         retrieved_ids = [r["chunk_id"] for r in results]
         requirements = row["_requirements"]
 
@@ -492,6 +492,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run the RAG eval suite.")
     parser.add_argument("--phase", choices=["1", "2", "both"], default="1")
     parser.add_argument(
+        "--retriever",
+        choices=["dense", "bm25", "compare"],
+        default="dense",
+        help="Phase 1 retriever. 'compare' runs both back to back — the only way "
+        "to tell whether the dense score reflects the pipeline or just an easy task.",
+    )
+    parser.add_argument(
         "--dump-answers",
         type=int,
         metavar="N",
@@ -515,7 +522,12 @@ def main() -> None:
         return
 
     if args.phase in ("1", "both"):
-        run_phase1(rows)
+        if args.retriever in ("dense", "compare"):
+            run_phase1(rows, retrieve, "dense · text-embedding-3-small")
+        if args.retriever in ("bm25", "compare"):
+            from app.bm25 import retrieve as bm25_retrieve
+
+            run_phase1(rows, bm25_retrieve, "bm25 · lexical, no model")
     if args.phase in ("2", "both"):
         run_phase2(rows)
 
