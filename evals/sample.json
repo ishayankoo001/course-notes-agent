@@ -1,0 +1,15 @@
+{
+  "chunks": [
+    "A gradient points in the direction of steepest ascent.",
+    "A Hessian matrix contains second partial derivatives.",
+    "A saddle point has both rising and falling directions.",
+    "A derivative measures the instantaneous rate of change."
+  ],
+  "queries": [
+    {"question": "Which direction does the gradient point toward?", "required": [1]},
+    {"question": "What does a Hessian matrix contain?", "required": [2]},
+    {"question": "Compare gradient and Hessian.", "required": [1, 2]},
+    {"question": "What is a saddle point?", "required": [3]},
+    {"question": "What measures instantaneous change?", "required": [4]}
+  ]
+}

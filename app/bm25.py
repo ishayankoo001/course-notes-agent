@@ -27,7 +27,6 @@ import math
 import re
 from functools import lru_cache
 
-from app.db import get_conn
 
 K1 = 1.5   # term-frequency saturation: how fast repeats stop adding value
 B = 0.75   # length normalisation: how much to penalise long documents
@@ -59,6 +58,8 @@ class BM25:
     """
 
     def __init__(self, ids: list[int], texts: list[str], k1: float = K1, b: float = B):
+        if not texts or len(ids) != len(texts):
+            raise ValueError("Provide one ID per text and at least one text")
         self.ids = ids
         self.k1, self.b = k1, b
         self.docs = [tokenize(t) for t in texts]
@@ -103,6 +104,8 @@ class BM25:
 def _index() -> tuple[BM25, dict[int, tuple[str, str]]]:
     """Build the index once per process. Cheap at this corpus size — the whole
     point of BM25 is that there is no model to load and nothing to embed."""
+    from app.db import get_conn
+
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(

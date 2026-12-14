@@ -1,5 +1,7 @@
 # course-notes-agent
 
+[Run the offline example](#try-the-offline-example) · [Full setup](#running-the-full-service)
+
 A RAG system over university course notes (Calculus 2), built **eval-first**: the
 retrieval pipeline is deliberately simple, and the most developed part of the
 repo is the harness that measures it.
@@ -263,12 +265,39 @@ Stated here because the numbers above are meaningless without them:
 - The hedged-refusal edge case in the judge is validated only against synthetic
   input; no real hedged refusal has ever been observed.
 
+## Project resources
+
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Release notes](CHANGELOG.md)
+
+The original code and synthetic example use the [MIT license](LICENSE).
+Third-party course materials and excerpts are excluded.
+
 ## Stack
 
 Python 3.13 · FastAPI · Postgres 16 + pgvector (Docker) · OpenAI
 (`text-embedding-3-small`, `gpt-5-mini`) · pymupdf · tiktoken
 
-## Running it
+## Try the offline example
+
+From the repository root, use Python 3.13 with no additional packages.
+
+```bash
+python3 -m evals.offline
+python3 -m unittest discover -v
+```
+
+The [sample](evals/sample.json) contains four original passages and five
+questions. Mean recall rises from 0.90 at rank one to 1.00 at rank two.
+The comparison question needs both the gradient and Hessian passages.
+Finding either one earns half credit. This example illustrates scoring.
+The 62-question results above use a separate course corpus.
+
+## Running the full service
+
+The original course PDFs are private. The anchors in `evals/dataset.jsonl`
+refer to those documents. For a different corpus, supply matching questions
+and anchors before running the full evaluation. Online calls may incur costs.
+
 
 Requires Docker and an `OPENAI_API_KEY` in `.env`. Course PDFs go in `data/`
 (gitignored).
